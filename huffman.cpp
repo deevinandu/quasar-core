@@ -2,6 +2,7 @@
 #include <queue>
 #include <iostream>
 #include <cstring>
+#include <stdexcept>
 
 class BitWriter {
 public:
@@ -89,6 +90,7 @@ void HuffmanCodec::generateCodes(const std::shared_ptr<Node>& root, const std::s
 
 std::vector<uint8_t> HuffmanCodec::compress(const std::vector<uint8_t>& input) {
     if (input.empty()) return {};
+    if (input.size() > UINT32_MAX) throw std::length_error("Huffman input exceeds 4 GiB");
 
     // 1. Frequency Analysis
     std::vector<uint32_t> frequencies(256, 0);
@@ -124,8 +126,10 @@ std::vector<uint8_t> HuffmanCodec::compress(const std::vector<uint8_t>& input) {
     return output;
 }
 
-std::vector<uint8_t> HuffmanCodec::decompress(const std::vector<uint8_t>& input) {
-    if (input.size() < 1024) return {};
+bool HuffmanCodec::decompress(const std::vector<uint8_t>& input, std::vector<uint8_t>& output, uint64_t expected_size) {
+    output.clear();
+    if (input.empty()) return expected_size == 0;
+    if (input.size() < 1024) return false;
 
     // 1. Read Frequency Table
     std::vector<uint32_t> frequencies(256);
@@ -140,27 +144,28 @@ std::vector<uint8_t> HuffmanCodec::decompress(const std::vector<uint8_t>& input)
 
     uint64_t totalChars = 0;
     for (uint32_t f : frequencies) totalChars += f;
-    if (totalChars == 0) return {};
+    if (totalChars == 0 || totalChars != expected_size) return false;
+
+    // Every symbol needs at least one bit
+    if (totalChars > (uint64_t)(input.size() - 1024) * 8) return false;
 
     // 2. Rebuild Tree
     auto root = buildTree(frequencies);
-    if (!root) return {};
+    if (!root) return false;
 
     // 3. Decode Bitstream
-    std::vector<uint8_t> output;
+    output.reserve(totalChars);
     BitReader reader(input, 1024);
-    
+
     for (uint64_t i = 0; i < totalChars; ++i) {
         auto curr = root;
         while (!curr->isLeaf()) {
             int bit = reader.readBit();
-            if (bit == -1) break;
+            if (bit == -1) { output.clear(); return false; }
             curr = (bit == 0) ? curr->left : curr->right;
-            // Handle edge case of single character tree
-            if (!curr) break; 
+            if (!curr) { output.clear(); return false; }
         }
-        if (curr) output.push_back(curr->ch);
+        output.push_back(curr->ch);
     }
-
-    return output;
+    return true;
 }

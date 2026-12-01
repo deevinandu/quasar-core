@@ -13,8 +13,10 @@ public:
     // The output includes 1024 bytes of frequency table (256 * 4 bytes) followed by bitstream.
     std::vector<uint8_t> compress(const std::vector<uint8_t>& input);
 
-    // Decompresses data compressed by the compress function.
-    std::vector<uint8_t> decompress(const std::vector<uint8_t>& input);
+    // Decompresses data produced by compress(). Fails (returns false) unless the
+    // stream decodes to exactly `expected_size` bytes, so a hostile frequency
+    // table cannot force an arbitrarily large allocation or decode loop.
+    bool decompress(const std::vector<uint8_t>& input, std::vector<uint8_t>& output, uint64_t expected_size);
 
 private:
     struct Node {

@@ -3,6 +3,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <cctype>
 #include <cmath>
 
 #if defined(__AVX2__) || defined(_M_AMD64) || defined(_M_X64)
@@ -24,7 +25,6 @@
 void haar1D_AVX2(const std::vector<float>& line, std::vector<float>& temp, int h) {
     int i = 0;
     __m256i mask = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
-    __m256 half = _mm256_set1_ps(0.5f);
 
     for (; i <= h - 4; i += 4) {
         // Load 8 floats (4 pairs)
@@ -153,26 +153,43 @@ void inverseTransform2D(GrayImage& img) {
     }
 }
 
+// Reads the next whitespace-delimited header token, skipping '#' comments.
+static bool readPGMToken(std::istream& in, std::string& tok) {
+    tok.clear();
+    int c;
+    while ((c = in.get()) != EOF) {
+        if (c == '#') { while ((c = in.get()) != EOF && c != '\n') {} continue; }
+        if (!std::isspace(c)) break;
+    }
+    if (c == EOF) return false;
+    do { tok.push_back((char)c); } while ((c = in.peek()) != EOF && !std::isspace(c) && c != '#' && in.get());
+    return true;
+}
+
 bool loadPGM(const std::string& path, GrayImage& img) {
     std::ifstream file(path, std::ios::binary);
     if (!file) return false;
 
-    std::string format;
-    int maxVal;
-    file >> format >> img.width >> img.height >> maxVal;
-    
-    // Skip single whitespace after maxVal
-    file.ignore(1);
+    std::string format, ws, hs, ms;
+    if (!readPGMToken(file, format) || format != "P5") return false;
+    if (!readPGMToken(file, ws) || !readPGMToken(file, hs) || !readPGMToken(file, ms)) return false;
 
-    if (format != "P5") return false;
+    long w, h, maxVal;
+    try { w = std::stol(ws); h = std::stol(hs); maxVal = std::stol(ms); } catch (...) { return false; }
+    // Only 8-bit PGM within the protocol's u16 dimension and pixel limits
+    if (w <= 0 || h <= 0 || w > 0xFFFF || h > 0xFFFF || maxVal != 255) return false;
+    if ((uint64_t)w * (uint64_t)h > qsr::MAX_PIXELS) return false;
 
-    img.data.assign(img.width * img.height, 0.0f);
-    std::vector<uint8_t> buffer(img.width * img.height);
-    file.read(reinterpret_cast<char*>(buffer.data()), buffer.size());
+    // Exactly one whitespace byte separates maxVal from the raster
+    if (!std::isspace(file.get())) return false;
 
-    for (size_t i = 0; i < buffer.size(); ++i) {
-        img.data[i] = static_cast<float>(buffer[i]);
-    }
+    std::vector<uint8_t> buffer((size_t)w * h);
+    if (!file.read(reinterpret_cast<char*>(buffer.data()), (std::streamsize)buffer.size())) return false;
+
+    img.width = (int)w;
+    img.height = (int)h;
+    img.data.assign(buffer.size(), 0.0f);
+    for (size_t i = 0; i < buffer.size(); ++i) img.data[i] = static_cast<float>(buffer[i]);
     return true;
 }
 

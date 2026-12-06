@@ -44,12 +44,10 @@ int bucket(uint32_t nb) {
 }
 
 // Context from already-coded neighbours (W, N, NW, NE) within the same band.
-uint32_t neighbourhood(const std::vector<uint32_t>& mag, int bw, int x, int y) {
-    auto at = [&](int xx, int yy) -> uint32_t {
-        if (xx < 0 || yy < 0 || xx >= bw) return 0;
-        return mag[(size_t)yy * bw + xx];
-    };
-    return at(x - 1, y) + at(x, y - 1) + ((at(x - 1, y - 1) + at(x + 1, y - 1)) >> 1);
+// `mag` has a zero border (one row above, one column each side), so no bounds checks.
+inline uint32_t neighbourhood(const uint32_t* mag, size_t idx, size_t pstride) {
+    const uint32_t* n = mag + idx - pstride;
+    return mag[idx - 1] + n[0] + ((n[-1] + n[1]) >> 1);
 }
 
 // LOCO-I median edge detector, used to predict the low-pass band
@@ -110,15 +108,17 @@ void traverse(int width, int height, const ImageParams& p, const std::vector<uin
     for (const Subband& b : subbands(width, height, p.levels)) {
         if (b.w == 0 || b.h == 0) continue;
         uint32_t bg = band_step(p.bg_step, b);
-        std::vector<uint32_t> mag((size_t)b.w * b.h, 0);
+        const size_t pstride = (size_t)b.w + 2;
+        std::vector<uint32_t> mag(pstride * (b.h + 1), 0);
         int cls = band_class(b);
         for (int y = 0; y < b.h; ++y) {
-            for (int x = 0; x < b.w; ++x) {
-                size_t idx = (size_t)(b.y0 + y) * width + (b.x0 + x);
+            size_t pidx = (size_t)(y + 1) * pstride + 1;
+            size_t idx = (size_t)(b.y0 + y) * width + b.x0;
+            for (int x = 0; x < b.w; ++x, ++pidx, ++idx) {
                 int roi = mask[idx];
                 uint32_t step = roi ? p.roi_step : bg;
-                int bk = bucket(neighbourhood(mag, b.w, x, y));
-                mag[(size_t)y * b.w + x] = visit(b, x, y, idx, cls, roi, bk, step);
+                int bk = bucket(neighbourhood(mag.data(), pidx, pstride));
+                mag[pidx] = visit(b, x, y, idx, cls, roi, bk, step);
             }
         }
     }

@@ -19,7 +19,8 @@ Three 1024×768 8-bit grayscale photos (768 KB raw each), with two ROIs (r=120 a
 
 | Metric | Value |
 | :--- | :--- |
-| **Encode / decode latency** | ~18 ms each per 1024×768 frame (single thread) |
+| **Encode / decode latency** | ~9 ms / ~10 ms per 1024×768 frame (single thread) |
+| **Frames delivered at 5% packet loss** | 19/20 with default FEC (12.5% overhead) vs 3/20 without |
 | **Generic binary data** | 200 KB word list → 69 KB (v2.1: 117 KB) |
 | **Security** | ChaCha20-Poly1305 (256-bit), RFC 8439 authenticated encryption |
 
@@ -45,13 +46,17 @@ Quasar follows a modular, pipelined architecture designed for zero-copy efficien
 *   **OS Randomness:** Keys and nonces come from the OS CSPRNG (`getrandom` / `getentropy` / `BCryptGenRandom`).
 
 ### 5. Transport Layer (UDP Fragmentation)
-*   **MTU-Aware Slicing:** A custom protocol that handles fragmentation and reassembly of large telemetry frames into 1400-byte UDP packets, bypassing TCP head-of-line blocking.
+*   **MTU-Aware Slicing:** Frames are split into 1400-byte UDP packets (1412 bytes on the wire), which fit IPv4 and IPv6 paths with a 1500-byte MTU and avoid TCP head-of-line blocking.
+*   **Reed-Solomon FEC:** Data packets are split into balanced groups of up to 16, and each group gets `--fec` parity packets (default 2, using a Cauchy Reed-Solomon code over GF(2^8)). Any 16 of a group's 18 packets rebuild it, so losing a packet no longer loses the frame.
+*   **Burst Interleaving:** Packets are sent position by position across groups, so a burst of consecutive losses is spread evenly over the groups. A 6-packet burst on a 3-group frame is always repaired.
+*   **Paced Transmission:** `--rate <kbps>` sets the sending rate from an absolute schedule (default 100 Mbit/s; 0 = unpaced), so radio links aren't flooded. This replaces the fixed 100 µs sleep.
+*   **IPv4, IPv6 and Hostnames:** The sender resolves any address or name. The receiver binds a dual-stack socket and falls back to IPv4 only.
 
 ## 🛠 Engineering Decisions
 *   **Deterministic Integer Pipeline:** Transform, quantization and entropy coding are all integer arithmetic, so a frame encoded on an ARM drone decodes identically on an x86 ground station. Building needs no SIMD flags.
-*   **Reliability vs. Latency:** Implemented a custom UDP reassembler with sequence-tracking to prioritize the most recent state estimate, a critical requirement for multi-agent swarm coordination.
+*   **Reliability vs. Latency:** The reassembler keeps frames separate per sender, so several drones can stream to one ground station. When a newer frame from a sender completes, that sender's older partial frames are dropped, so the newest state estimate always wins. Late packets of an already-delivered frame are ignored.
 *   **Security Architecture:** Uses a **Pre-Shared Key (PSK)** with a random 96-bit nonce per frame. Keys must be exactly 64 hex characters. When a PSK is loaded, the receiver rejects unencrypted frames unless `--allow-plaintext` is given.
-*   **Untrusted-Input Hardening:** Every header field, UDP chunk and Huffman table is validated against fixed limits (64 MiB source, 4096×4096 image, 4 in-flight frames, 128 MiB reassembly buffer, 2 s frame timeout) before anything is allocated.
+*   **Untrusted-Input Hardening:** Every header field, UDP packet and coded stream is validated against fixed limits (64 MiB source, 4096×4096 image, 8 in-flight frames, 128 MiB reassembly buffer, 2 s frame timeout) before anything is allocated.
 
 ## 📡 Wire Protocol Specification (.qsr, v2)
 
@@ -75,18 +80,22 @@ Archive = `header (107 B) | payload | tag (16 B, only if encrypted)`. All intege
 | 0x3A | 1 | ROI count | 0–8 |
 | 0x3B | 48 | ROIs | 8 × (x u16, y u16, r u16) |
 
-**UDP packet:** `frame_id u32 | chunk_id u16 | total_chunks u16 | data_size u16 | payload`, all little-endian. Every chunk except the last carries exactly 1400 bytes. Each sender process starts at a random `frame_id`.
+**UDP packet:** `frame_id u32 | frame_bytes u32 | index u16 | group u8 | parity u8 | payload`, all little-endian.
+- The frame has D = ⌈frame_bytes / 1400⌉ data packets (`index` 0…D−1), each 1400 bytes except the last.
+- They are split into ⌈D / group⌉ groups whose sizes differ by at most one.
+- Group *g* gets `parity` packets at `index` D + g·parity + j, always 1400 bytes.
+- Each sender process starts at a random `frame_id`.
 
 ## 🚀 Deployment
 
 ### Build from Source
 ```bash
-g++ -std=c++20 -O2 main.cpp aead.cpp chacha.cpp codec.cpp wavelet.cpp udp_link.cpp quasar_format.cpp -o quasar
+g++ -std=c++20 -O2 main.cpp aead.cpp chacha.cpp codec.cpp fec.cpp wavelet.cpp udp_link.cpp quasar_format.cpp -o quasar
 ```
 
 ### Run Tests
 ```bash
-for t in aead protocol codec chacha wavelet; do g++ -std=c++20 -fsanitize=address,undefined test_$t.cpp aead.cpp chacha.cpp codec.cpp wavelet.cpp udp_link.cpp quasar_format.cpp -o test_$t && ./test_$t || break; done
+for t in aead protocol codec chacha wavelet; do g++ -std=c++20 -fsanitize=address,undefined test_$t.cpp aead.cpp chacha.cpp codec.cpp fec.cpp wavelet.cpp udp_link.cpp quasar_format.cpp -o test_$t && ./test_$t || break; done
 ```
 
 ### Key Setup
@@ -97,7 +106,7 @@ The PSK is read from `--key-file`, then `$QUASAR_KEY`, then `--key`. `--key` sti
 
 ### Transmit (Agent Node)
 ```bash
-./quasar telemetry.pgm --roi 320 240 150 --bg-step 24 --encrypt --tx [GCS_IP] 9000 --key-file mission.psk
+./quasar telemetry.pgm --roi 320 240 150 --bg-step 24 --encrypt --tx [GCS_HOST] 9000 --key-file mission.psk --fec 2 --rate 20000
 ```
 
 ### Receive (Ground Control)
@@ -111,4 +120,4 @@ The PSK is read from `--key-file`, then `$QUASAR_KEY`, then `--key`. `--key` sti
 *Figure 1: Saliency-masked reconstruction from the v1 pipeline, where the background was discarded. Since v2.2 the ROI is bit-exact and the background is kept at reduced quality (`--bg-step`).*
 
 ---
-**Status:** v2.2: authenticated QSR2 wire format with the 5/3 wavelet and range-coder pipeline (not compatible with QSR1)
+**Status:** v2.3: authenticated QSR2 archives, 5/3 wavelet and range-coder pipeline, Reed-Solomon FEC transport (archives are not compatible with QSR1, and packets are not compatible with v2.2 receivers)

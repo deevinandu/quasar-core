@@ -1,5 +1,5 @@
 /**
- * Quasar Protocol - Comprehensive Mission Edition (v2.2)
+ * Quasar Protocol - Comprehensive Mission Edition (v2.3)
  *
  * Author: Deevinandu
  * Purpose: Multipurpose telemetry/archive tool for ISRO IRoC-U and Thesis.
@@ -177,10 +177,10 @@ static bool write_output(const Decoded& d, const std::string& base, std::string&
 }
 
 static void print_usage(const char* prog) {
-    std::cerr << "Quasar Protocol v2.2 | Systems Engineer: Deevinandu\n"
+    std::cerr << "Quasar Protocol v2.3 | Systems Engineer: Deevinandu\n"
               << "Usage: " << prog << " <input/port> [options...]\n\n"
               << "Modes:\n"
-              << "  --tx <ip> <port>      Stream mission data to GCS via UDP\n"
+              << "  --tx <host> <port>    Stream mission data to GCS via UDP (IPv4, IPv6 or hostname)\n"
               << "  --rx <port>           Listen as GCS (Base Station)\n"
               << "  --unpack              Restore a local .qsr file to disk\n\n"
               << "Multi-ROI Logic (ISRO IRoC-U):\n"
@@ -193,6 +193,9 @@ static void print_usage(const char* prog) {
               << "                        $QUASAR_KEY is used if no key file is given\n"
               << "  --key <hex>           PSK on the command line (visible in process list)\n"
               << "  --allow-plaintext     Rx: accept unencrypted frames even when a PSK is set\n"
+              << "\nTransport (--tx):\n"
+              << "  --fec <0-32>          Reed-Solomon parity packets per 16 data packets (default 2; 0 = off)\n"
+              << "  --rate <kbps>         Pacing rate in kbit/s (default 100000; 0 = unpaced)\n"
               << "\nCompression (images):\n"
               << "  --roi-step <1-255>    ROI quantization step (default 1 = lossless)\n"
               << "  --bg-step <0-65535>   Background quantization step (default 24; 0 = drop background)\n";
@@ -210,6 +213,7 @@ int main(int argc, char* argv[]) {
     KeySource key_src;
     int tx_port = 0, rx_port = 0;
     ImageParams img_params;
+    TxOptions tx_opts;
 
     std::vector<ROI> mission_targets;
     float est_x = 0.0f, est_y = 0.0f, est_z = 0.0f;
@@ -227,6 +231,16 @@ int main(int argc, char* argv[]) {
             else if (arg == "--encrypt") do_encrypt = true;
             else if (arg == "--allow-plaintext") allow_plaintext = true;
             else if (arg == "--scale") throw std::invalid_argument("--scale was replaced by --roi-step / --bg-step");
+            else if (arg == "--fec" && i + 1 < argc) {
+                unsigned long v = std::stoul(argv[++i]);
+                if (v > udp::MAX_PARITY) throw std::out_of_range("--fec must be 0-32");
+                tx_opts.parity = (uint8_t)v;
+            }
+            else if (arg == "--rate" && i + 1 < argc) {
+                unsigned long v = std::stoul(argv[++i]);
+                if (v > UINT32_MAX) throw std::out_of_range("--rate too large");
+                tx_opts.rate_kbps = (uint32_t)v;
+            }
             else if (arg == "--bg-step" && i + 1 < argc) img_params.bg_step = parse_u16(argv[++i]);
             else if (arg == "--roi-step" && i + 1 < argc) {
                 uint16_t v = parse_u16(argv[++i]);
@@ -279,7 +293,15 @@ int main(int argc, char* argv[]) {
         uint64_t last_timestamp = 0; // replay protection for authenticated frames
         std::vector<uint8_t> frame;
 
+        RxStats last_stats;
         while (rx.receive(frame)) {
+            const RxStats& now = rx.stats();
+            std::cout << "[Rx] Frame reassembled (" << frame.size() << " bytes";
+            if (now.recovered > last_stats.recovered) std::cout << ", FEC repaired " << now.recovered - last_stats.recovered << " packets";
+            if (now.superseded > last_stats.superseded) std::cout << ", " << now.superseded - last_stats.superseded << " older frame(s) superseded";
+            if (now.expired > last_stats.expired) std::cout << ", " << now.expired - last_stats.expired << " incomplete frame(s) expired";
+            std::cout << ")" << std::endl;
+            last_stats = now;
             std::string error;
             auto decoded = decode_archive(frame, key ? key->data() : nullptr, error);
             if (!decoded) { std::cerr << "[Rx] Dropped frame: " << error << std::endl; continue; }
@@ -393,7 +415,7 @@ int main(int argc, char* argv[]) {
 
         if (mode_tx) {
             std::cout << "[Tx] Blasting " << fullArchive.size() << " bytes to " << tx_ip << ":" << tx_port << std::endl;
-            QuasarTx tx;
+            QuasarTx tx(tx_opts);
             if (!tx.send_frame(fullArchive, tx_ip, tx_port)) return 1;
         } else {
             std::string outputPath = arg1 + ".qsr";

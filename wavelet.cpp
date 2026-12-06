@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <fstream>
 #include <iostream>
 
@@ -111,27 +112,86 @@ static void dilate53(uint8_t* m, int n, uint8_t* tmp) {
     std::copy(tmp, tmp + n, m);
 }
 
-// Applies a 1D operation to every row, then every column, of the top-left w x h region.
-template <typename T, typename Op>
-static void rows_then_cols(std::vector<T>& c, int stride, int w, int h, Op op, bool cols_first = false) {
-    std::vector<T> line(std::max(w, h)), tmp(std::max(w, h));
-    auto do_rows = [&] {
-        for (int y = 0; y < h; ++y) op(&c[(size_t)y * stride], w, tmp.data());
-    };
-    auto do_cols = [&] {
-        for (int x = 0; x < w; ++x) {
-            for (int y = 0; y < h; ++y) line[y] = c[(size_t)y * stride + x];
-            op(line.data(), h, tmp.data());
-            for (int y = 0; y < h; ++y) c[(size_t)y * stride + x] = line[y];
+// Vertical passes work on whole rows at a time (contiguous, auto-vectorizable) instead
+// of gathering one column at a time, which thrashes the cache on large images.
+
+// Vertical forward lifting of the top-left w x h region
+static void vert_fwd(std::vector<int32_t>& c, int stride, int w, int h, std::vector<int32_t>& tmp) {
+    if (h < 2) return;
+    const int nL = (h + 1) / 2, nH = h / 2;
+    tmp.resize((size_t)h * w);
+    auto row = [&](int y) { return &c[(size_t)y * stride]; };
+    auto T = [&](int y) { return &tmp[(size_t)y * w]; };
+    for (int i = 0; i < nH; ++i) {
+        const int32_t* e = row(2 * i);
+        const int32_t* o = row(2 * i + 1);
+        const int32_t* r = row(2 * i + 2 < h ? 2 * i + 2 : 2 * i);
+        int32_t* H = T(nL + i);
+        for (int x = 0; x < w; ++x) H[x] = o[x] - ((e[x] + r[x]) >> 1);
+    }
+    for (int i = 0; i < nL; ++i) {
+        const int32_t* e = row(2 * i);
+        const int32_t* hl = T(nL + (i > 0 ? i - 1 : 0));
+        const int32_t* hr = T(nL + (i < nH ? i : nH - 1));
+        int32_t* L = T(i);
+        for (int x = 0; x < w; ++x) L[x] = e[x] + ((hl[x] + hr[x] + 2) >> 2);
+    }
+    for (int y = 0; y < h; ++y) std::copy(T(y), T(y) + w, row(y));
+}
+
+static void vert_inv(std::vector<int32_t>& c, int stride, int w, int h, std::vector<int32_t>& tmp) {
+    if (h < 2) return;
+    const int nL = (h + 1) / 2, nH = h / 2;
+    tmp.resize((size_t)h * w);
+    auto row = [&](int y) { return &c[(size_t)y * stride]; };
+    auto T = [&](int y) { return &tmp[(size_t)y * w]; };
+    for (int i = 0; i < nL; ++i) {
+        const int32_t* L = row(i);
+        const int32_t* hl = row(nL + (i > 0 ? i - 1 : 0));
+        const int32_t* hr = row(nL + (i < nH ? i : nH - 1));
+        int32_t* e = T(2 * i);
+        for (int x = 0; x < w; ++x) e[x] = L[x] - ((hl[x] + hr[x] + 2) >> 2);
+    }
+    for (int i = 0; i < nH; ++i) {
+        const int32_t* H = row(nL + i);
+        const int32_t* e = T(2 * i);
+        const int32_t* r = T(i + 1 < nL ? 2 * i + 2 : 2 * i);
+        int32_t* o = T(2 * i + 1);
+        for (int x = 0; x < w; ++x) o[x] = H[x] + ((e[x] + r[x]) >> 1);
+    }
+    for (int y = 0; y < h; ++y) std::copy(T(y), T(y) + w, row(y));
+}
+
+// Vertical form of dilate53: output L/H row j depends on input rows 2j-2 .. 2j+3
+static void vert_dilate(std::vector<uint8_t>& m, int stride, int w, int h, std::vector<uint8_t>& tmp) {
+    if (h < 2) return;
+    const int nL = (h + 1) / 2, nH = h / 2;
+    tmp.assign((size_t)h * w, 0);
+    for (int part = 0; part < 2; ++part) {
+        int count = part == 0 ? nL : nH, base = part == 0 ? 0 : nL;
+        for (int j = 0; j < count; ++j) {
+            uint8_t* out = &tmp[(size_t)(base + j) * w];
+            for (int k = std::max(0, 2 * j - 2); k <= std::min(h - 1, 2 * j + 3); ++k) {
+                const uint8_t* in = &m[(size_t)k * stride];
+                for (int x = 0; x < w; ++x) out[x] |= in[x];
+            }
         }
-    };
-    if (cols_first) { do_cols(); do_rows(); } else { do_rows(); do_cols(); }
+    }
+    for (int y = 0; y < h; ++y) std::copy(&tmp[(size_t)y * w], &tmp[(size_t)y * w] + w, &m[(size_t)y * stride]);
+}
+
+template <typename T, typename Op>
+static void each_row(std::vector<T>& c, int stride, int w, int h, Op op) {
+    std::vector<T> tmp(w);
+    for (int y = 0; y < h; ++y) op(&c[(size_t)y * stride], w, tmp.data());
 }
 
 void dwt53_forward(std::vector<int32_t>& c, int width, int height, int levels) {
+    std::vector<int32_t> tmp;
     int w = width, h = height;
     for (int l = 0; l < levels && (w > 1 || h > 1); ++l) {
-        rows_then_cols(c, width, w, h, fwd53);
+        each_row(c, width, w, h, fwd53);
+        vert_fwd(c, width, w, h, tmp);
         w = (w + 1) / 2; h = (h + 1) / 2;
     }
 }
@@ -143,8 +203,11 @@ void dwt53_inverse(std::vector<int32_t>& c, int width, int height, int levels) {
         dims.push_back({w, h});
         w = (w + 1) / 2; h = (h + 1) / 2;
     }
-    for (auto it = dims.rbegin(); it != dims.rend(); ++it)
-        rows_then_cols(c, width, it->first, it->second, inv53, /*cols_first=*/true);
+    std::vector<int32_t> tmp;
+    for (auto it = dims.rbegin(); it != dims.rend(); ++it) {
+        vert_inv(c, width, it->first, it->second, tmp);
+        each_row(c, width, it->first, it->second, inv53);
+    }
 }
 
 int default_levels(int width, int height) {
@@ -176,18 +239,24 @@ std::vector<Subband> subbands(int width, int height, int levels) {
 
 std::vector<uint8_t> roi_coefficient_mask(int width, int height, int levels, const ROI* rois, int roi_count) {
     std::vector<uint8_t> m((size_t)width * height, 0);
-    for (int y = 0; y < height; ++y) {
-        for (int x = 0; x < width; ++x) {
-            for (int k = 0; k < roi_count; ++k) {
-                int64_t dx = x - (int64_t)rois[k].x, dy = y - (int64_t)rois[k].y, r = rois[k].r;
-                if (dx * dx + dy * dy <= r * r) { m[(size_t)y * width + x] = 1; break; }
-            }
+    // Fill each circle row by row as a horizontal span
+    for (int k = 0; k < roi_count; ++k) {
+        const int64_t cx = rois[k].x, cy = rois[k].y, r = rois[k].r;
+        for (int64_t y = std::max<int64_t>(0, cy - r); y <= std::min<int64_t>(height - 1, cy + r); ++y) {
+            int64_t dy = y - cy, rem = r * r - dy * dy;
+            int64_t half = (int64_t)std::sqrt((double)rem);
+            while (half * half > rem) --half;                 // exact integer sqrt
+            while ((half + 1) * (half + 1) <= rem) ++half;
+            int64_t x0 = std::max<int64_t>(0, cx - half), x1 = std::min<int64_t>(width - 1, cx + half);
+            if (x0 <= x1) std::fill(&m[(size_t)y * width + x0], &m[(size_t)y * width + x1] + 1, 1);
         }
     }
     // Propagate through each level exactly like the forward transform's layout
+    std::vector<uint8_t> tmp;
     int w = width, h = height;
     for (int l = 0; l < levels && (w > 1 || h > 1); ++l) {
-        rows_then_cols(m, width, w, h, dilate53);
+        each_row(m, width, w, h, dilate53);
+        vert_dilate(m, width, w, h, tmp);
         w = (w + 1) / 2; h = (h + 1) / 2;
     }
     return m;

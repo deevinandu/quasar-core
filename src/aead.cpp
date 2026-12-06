@@ -13,6 +13,9 @@
     #include <cerrno>
 #else
     #include <unistd.h>
+    #if defined(__APPLE__)
+        #include <sys/random.h> // getentropy
+    #endif
 #endif
 
 // --- Poly1305 (26-bit limb implementation, after poly1305-donna-32) ---

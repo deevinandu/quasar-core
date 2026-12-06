@@ -1,0 +1,17 @@
+# Build trees
+build/
+build-*/
+cmake-build-*/
+
+# Quasar outputs
+*.qsr
+*.recovered*
+rx_*.pgm
+rx_*.bin
+
+# Fuzzing
+corpus/
+crashes/
+crash-*
+leak-*
+timeout-*

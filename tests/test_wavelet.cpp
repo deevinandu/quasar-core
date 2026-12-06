@@ -1,14 +1,10 @@
 // Integer 5/3 wavelet: perfect reconstruction and ROI mask dependency coverage.
 #include "wavelet.h"
+#include "test_util.h"
 
 #include <iostream>
 #include <random>
 
-static int failures = 0;
-static void check(bool ok, const std::string& name) {
-    std::cout << (ok ? "[PASS] " : "[FAIL] ") << name << std::endl;
-    if (!ok) failures++;
-}
 
 int main() {
     std::mt19937 rng(7);
@@ -64,6 +60,5 @@ int main() {
         check(ok, "ROI pixels depend only on masked coefficients (" + std::to_string(marked) + "/" + std::to_string(mask.size()) + " marked)");
     }
 
-    std::cout << (failures ? "Wavelet tests FAILED" : "Wavelet tests SUCCESSFUL") << std::endl;
-    return failures ? 1 : 0;
+    return qtest::finish("Wavelet");
 }

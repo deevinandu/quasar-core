@@ -1,5 +1,6 @@
 // RFC 8439 test vectors for Poly1305 (2.5.2) and ChaCha20-Poly1305 AEAD (2.8.2).
 #include "aead.h"
+#include "test_util.h"
 #include <cstring>
 #include <iostream>
 #include <string>
@@ -11,11 +12,6 @@ static std::vector<uint8_t> hex(const std::string& s) {
     return out;
 }
 
-static int failures = 0;
-static void check(bool ok, const char* name) {
-    std::cout << (ok ? "[PASS] " : "[FAIL] ") << name << std::endl;
-    if (!ok) failures++;
-}
 
 int main() {
     // RFC 8439 2.5.2
@@ -61,6 +57,5 @@ int main() {
     secure_random(r1, 32); secure_random(r2, 32);
     check(std::memcmp(r1, r2, 32) != 0, "secure_random produces distinct output");
 
-    std::cout << (failures ? "AEAD tests FAILED" : "AEAD tests SUCCESSFUL") << std::endl;
-    return failures ? 1 : 0;
+    return qtest::finish("AEAD");
 }

@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux GCC (Release, -Werror)
+            os: ubuntu-24.04
+            config: -DCMAKE_BUILD_TYPE=Release -DQUASAR_WERROR=ON
+          - name: Linux GCC (ASan + UBSan)
+            os: ubuntu-24.04
+            config: -DCMAKE_BUILD_TYPE=Debug -DQUASAR_SANITIZE=ON
+          - name: macOS Clang (Release)
+            os: macos-14
+            config: -DCMAKE_BUILD_TYPE=Release
+          - name: Windows MSVC (Release)
+            os: windows-2022
+            config: ""
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build ${{ matrix.config }}
+      - name: Build
+        run: cmake --build build --config Release --parallel
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+
+  fuzz:
+    name: libFuzzer (Clang, 60 s per target)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: CXX=clang++ cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DQUASAR_FUZZ=ON
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Unit and smoke tests
+        run: ctest --test-dir build --output-on-failure
+      - name: Fuzz
+        run: |
+          mkdir -p crashes
+          for f in archive codec udp; do
+            ./build/fuzz_${f}_smoke --write-seeds corpus/$f
+            ./build/fuzz_$f corpus/$f -max_total_time=60 -rss_limit_mb=2048 -artifact_prefix=crashes/${f}- -print_final_stats=1
+          done
+      - name: Upload crash reproducers
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes
+          path: crashes/

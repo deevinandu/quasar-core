@@ -1,16 +1,13 @@
 // Image and byte codecs: exact ROI reconstruction, round trips and corrupted-stream safety.
 #include "codec.h"
+#include "test_util.h"
 #include "range_coder.h"
 
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <random>
 
-static int failures = 0;
-static void check(bool ok, const std::string& name) {
-    std::cout << (ok ? "[PASS] " : "[FAIL] ") << name << std::endl;
-    if (!ok) failures++;
-}
 
 // Smooth gradient + texture + noise, roughly photo-like
 static GrayImage synth(int w, int h, std::mt19937& rng) {
@@ -139,6 +136,5 @@ int main() {
         check(true, "1500 corrupted image + byte streams decoded safely");
     }
 
-    std::cout << (failures ? "Codec tests FAILED" : "Codec tests SUCCESSFUL") << std::endl;
-    return failures ? 1 : 0;
+    return qtest::finish("Codec");
 }

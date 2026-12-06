@@ -1,5 +1,6 @@
 // Header serialization/validation and UDP reassembly hardening.
 #include "quasar_format.h"
+#include "test_util.h"
 #include "udp_link.h"
 
 #include <cstring>
@@ -8,11 +9,6 @@
 #include <string>
 #include <vector>
 
-static int failures = 0;
-static void check(bool ok, const std::string& name) {
-    std::cout << (ok ? "[PASS] " : "[FAIL] ") << name << std::endl;
-    if (!ok) failures++;
-}
 
 // Raw packet: frame_id | frame_bytes | index | group | parity | payload
 static std::vector<uint8_t> packet(uint32_t frame, uint32_t bytes, uint16_t index, uint8_t group, uint8_t parity, size_t payload) {
@@ -182,6 +178,5 @@ int main() {
         check(got && rx.inflight_frames() == 0 && rx.stats().superseded == 1, "newer frame supersedes older partial frame");
     }
 
-    std::cout << (failures ? "Protocol tests FAILED" : "Protocol tests SUCCESSFUL") << std::endl;
-    return failures ? 1 : 0;
+    return qtest::finish("Protocol");
 }

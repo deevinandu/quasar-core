@@ -3,7 +3,7 @@
 
 ![Standard](https://img.shields.io/badge/Standard-C%2B%2B20-blue.svg?style=flat-square)
 ![Platform](https://img.shields.io/badge/Platform-ARMv8%20%7C%20x86__64-orange)
-![Status](https://img.shields.io/badge/Status-Operational-brightgreen)
+[![CI](https://github.com/deevinandu/quasar-core/actions/workflows/ci.yml/badge.svg)](https://github.com/deevinandu/quasar-core/actions/workflows/ci.yml)
 
 Quasar is a specialized telemetry pipeline designed for autonomous systems operating under extreme bandwidth, latency, or security constraints. By combining Digital Signal Processing (DSP) with Information Theory, Quasar enables robots to prioritize critical "Region of Interest" (ROI) data, achieving significant data reduction without sacrificing scientific precision.
 
@@ -13,9 +13,9 @@ Three 1024×768 8-bit grayscale photos (768 KB raw each), with two ROIs (r=120 a
 | Pipeline | Archive size | ROI pixels | Background |
 | :--- | :--- | :--- | :--- |
 | v2.1 (Haar + 32-bit quantization + byte Huffman) | 473–485 KB | float round trip | discarded (black) |
-| **v2.2, `--bg-step 0`** | **29–41 KB** | **bit-exact (lossless)** | discarded |
-| **v2.2, default (`--bg-step 24`)** | **31–63 KB** | **bit-exact (lossless)** | kept, 32–40 dB PSNR |
-| v2.2, whole frame as ROI | 202–339 KB | bit-exact | — (5–20% smaller than optimized PNG) |
+| **Current, `--bg-step 0`** | **29–41 KB** | **bit-exact (lossless)** | discarded |
+| **Current, default (`--bg-step 24`)** | **31–63 KB** | **bit-exact (lossless)** | kept, 32–40 dB PSNR |
+| Current, whole frame as ROI | 202–339 KB | bit-exact | — (5–20% smaller than optimized PNG) |
 
 | Metric | Value |
 | :--- | :--- |
@@ -25,7 +25,7 @@ Three 1024×768 8-bit grayscale photos (768 KB raw each), with two ROIs (r=120 a
 | **Security** | ChaCha20-Poly1305 (256-bit), RFC 8439 authenticated encryption |
 
 ## 🏗 Systems Architecture
-Quasar follows a modular, pipelined architecture designed for zero-copy efficiency and minimal memory footprint.
+Quasar is a small static library (`libquasar_core`) with a command-line front end. Each stage below is its own module and is tested separately.
 
 ### 1. Vision Engine (Wavelet Domain)
 *   **Reversible LeGall 5/3 Wavelet:** The integer lifting transform used by lossless JPEG 2000, applied over up to 6 levels. It handles any width or height (odd included) and reconstructs exactly.
@@ -56,7 +56,7 @@ Quasar follows a modular, pipelined architecture designed for zero-copy efficien
 *   **Deterministic Integer Pipeline:** Transform, quantization and entropy coding are all integer arithmetic, so a frame encoded on an ARM drone decodes identically on an x86 ground station. Building needs no SIMD flags.
 *   **Reliability vs. Latency:** The reassembler keeps frames separate per sender, so several drones can stream to one ground station. When a newer frame from a sender completes, that sender's older partial frames are dropped, so the newest state estimate always wins. Late packets of an already-delivered frame are ignored.
 *   **Security Architecture:** Uses a **Pre-Shared Key (PSK)** with a random 96-bit nonce per frame. Keys must be exactly 64 hex characters. When a PSK is loaded, the receiver rejects unencrypted frames unless `--allow-plaintext` is given.
-*   **Untrusted-Input Hardening:** Every header field, UDP packet and coded stream is validated against fixed limits (64 MiB source, 4096×4096 image, 8 in-flight frames, 128 MiB reassembly buffer, 2 s frame timeout) before anything is allocated.
+*   **Untrusted-Input Hardening:** Every header field, UDP packet and coded stream is validated against fixed limits (64 MiB source, 4096×4096 image, 8 in-flight frames, 128 MiB reassembly buffer, 2 s frame timeout) before anything is allocated. The archive parser, codecs and UDP reassembler are continuously fuzzed (see [Fuzzing](#fuzzing)).
 
 ## 📡 Wire Protocol Specification (.qsr, v2)
 
@@ -89,14 +89,56 @@ Archive = `header (107 B) | payload | tag (16 B, only if encrypted)`. All intege
 ## 🚀 Deployment
 
 ### Build from Source
+Requires CMake 3.16+ and a C++20 compiler (GCC 11+, Clang 14+ or MSVC 2022). There are no other dependencies.
 ```bash
-g++ -std=c++20 -O2 main.cpp aead.cpp chacha.cpp codec.cpp fec.cpp wavelet.cpp udp_link.cpp quasar_format.cpp -o quasar
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel
 ```
+This produces `build/quasar` (the CLI) and `build/libquasar_core.a`.
+
+| CMake option | Default | Effect |
+| :--- | :--- | :--- |
+| `QUASAR_BUILD_TESTS` | ON | Unit tests and fuzz smoke tests (CTest) |
+| `QUASAR_SANITIZE` | OFF | Build everything with AddressSanitizer + UBSan |
+| `QUASAR_FUZZ` | OFF | Also build libFuzzer targets (Clang only) |
+| `QUASAR_WERROR` | OFF | Treat warnings as errors |
 
 ### Run Tests
 ```bash
-for t in aead protocol codec chacha wavelet; do g++ -std=c++20 -fsanitize=address,undefined test_$t.cpp aead.cpp chacha.cpp codec.cpp fec.cpp wavelet.cpp udp_link.cpp quasar_format.cpp -o test_$t && ./test_$t || break; done
+cmake -S . -B build-asan -DQUASAR_SANITIZE=ON -DCMAKE_BUILD_TYPE=Debug && cmake --build build-asan --parallel && ctest --test-dir build-asan --output-on-failure
 ```
+The suites cover the RFC 8439 ChaCha20 and AEAD test vectors, wavelet perfect reconstruction and ROI exactness, the codecs, the archive API and replay gate, header and packet validation, and FEC under simulated loss. CI runs them on Linux (GCC, Release with `-Werror`, and ASan/UBSan), macOS and Windows.
+
+### Fuzzing
+There are three fuzz targets in `fuzz/`: `archive` (a hostile `.qsr` frame), `codec` (image and byte decoders with arbitrary parameters) and `udp` (hostile packet sequences through reassembly and FEC).
+- Each target also builds as `fuzz_<target>_smoke` with a portable mutation driver, and CTest runs that driver on every build.
+- To run longer: `QUASAR_FUZZ_ITERS=1000000 ./build/fuzz_codec_smoke`.
+- To replay a crash file: `./build/fuzz_codec_smoke crash-file`.
+
+With Clang, use libFuzzer:
+```bash
+CXX=clang++ cmake -S . -B build-fuzz -DQUASAR_FUZZ=ON && cmake --build build-fuzz --parallel
+./build-fuzz/fuzz_codec_smoke --write-seeds corpus/codec && ./build-fuzz/fuzz_codec corpus/codec -max_total_time=600
+```
+
+### Library Use
+```cpp
+#include "archive.h"   // link quasar_core
+
+quasar::Mission m;
+m.rois = {{320, 240, 150}};
+std::vector<uint8_t> frame = quasar::pack_image(img, ImageParams{}, m, key);  // key = 32-byte PSK or nullptr
+
+std::string error;
+if (auto d = quasar::unpack(frame, key, error)) { /* d->image, d->header */ }
+```
+
+### Project Layout
+| Path | Contents |
+| :--- | :--- |
+| `src/` | Library sources and `main.cpp` (CLI) |
+| `tests/` | Unit test suites (CTest) |
+| `fuzz/` | Fuzz targets and the portable mutation driver |
+| `dashboard.py` | Live viewer: watches the working directory for `rx_*.pgm` files from `--rx` and plots the decoded data volume (this is output size, not link bandwidth). Needs `matplotlib` and `watchdog`. |
 
 ### Key Setup
 ```bash
@@ -120,4 +162,4 @@ The PSK is read from `--key-file`, then `$QUASAR_KEY`, then `--key`. `--key` sti
 *Figure 1: Saliency-masked reconstruction from the v1 pipeline, where the background was discarded. Since v2.2 the ROI is bit-exact and the background is kept at reduced quality (`--bg-step`).*
 
 ---
-**Status:** v2.3: authenticated QSR2 archives, 5/3 wavelet and range-coder pipeline, Reed-Solomon FEC transport (archives are not compatible with QSR1, and packets are not compatible with v2.2 receivers)
+**Status:** v2.4: authenticated QSR2 archives, 5/3 wavelet and range-coder pipeline, Reed-Solomon FEC transport, and a CMake build with CI and fuzzing. Archives are not compatible with QSR1, and packets are not compatible with v2.2 receivers.

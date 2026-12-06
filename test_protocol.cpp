@@ -1,11 +1,9 @@
-// Header serialization/validation, Huffman bounds and UDP reassembly hardening.
-#include "huffman.h"
+// Header serialization/validation and UDP reassembly hardening.
 #include "quasar_format.h"
 #include "udp_link.h"
 
 #include <cstring>
 #include <iostream>
-#include <random>
 #include <vector>
 
 static int failures = 0;
@@ -28,7 +26,7 @@ static QuasarHeader valid_image_header() {
     h.file_type = 2;
     h.flags = qsr::FLAG_WAVELET | qsr::FLAG_ENCRYPTED;
     h.width = 640; h.height = 480; h.original_size = 640 * 480;
-    h.scale = 10.0f;
+    h.bg_step = 24; h.roi_step = 1; h.levels = 5;
     h.timestamp_ms = 1764547200123ull;
     h.est_x = 1.5f; h.est_y = -2.25f; h.est_z = 30.0f;
     h.target_id = 0xDEADBEEF;
@@ -63,38 +61,12 @@ int main() {
         check(!mutate([](QuasarHeader& m) { m.flags |= 0x10; }), "rejects unknown flags");
         check(!mutate([](QuasarHeader& m) { m.width = 65535; m.height = 65535; m.original_size = 65535ull * 65535; }), "rejects oversized image");
         check(!mutate([](QuasarHeader& m) { m.original_size = 5; }), "rejects size/dimension mismatch");
-        check(!mutate([](QuasarHeader& m) { m.scale = 0.0f; }), "rejects zero scale");
-        check(!mutate([](QuasarHeader& m) { m.flags = qsr::FLAG_HUFFMAN; m.original_size = qsr::MAX_ORIGINAL_SIZE + 1; }), "rejects oversized binary");
+        check(!mutate([](QuasarHeader& m) { m.roi_step = 0; }), "rejects zero ROI step");
+        check(!mutate([](QuasarHeader& m) { m.levels = 7; }), "rejects too many levels");
+        check(!mutate([](QuasarHeader& m) { m.flags = qsr::FLAG_BINARY; m.original_size = qsr::MAX_ORIGINAL_SIZE + 1; }), "rejects oversized binary");
 
         std::vector<uint8_t> v1(qsr::HEADER_SIZE, 0); std::memcpy(v1.data(), "QSR1", 4);
         check(!QuasarHeader::parse(v1.data(), v1.size(), err), "rejects legacy QSR1 archives");
-    }
-
-    // --- Huffman bounds and random corruption ---
-    {
-        HuffmanCodec codec;
-        std::vector<uint8_t> input(5000);
-        std::mt19937 rng(42);
-        for (auto& b : input) b = (uint8_t)(rng() % 7);
-        auto comp = codec.compress(input);
-        std::vector<uint8_t> out;
-        check(codec.decompress(comp, out, input.size()) && out == input, "huffman round trip");
-
-        // Hostile table claiming ~1 TiB of output must be refused without allocating it
-        std::vector<uint8_t> hostile(1024 + 16, 0);
-        for (int s = 0; s < 256; ++s) { hostile[s * 4 + 3] = 0xFF; }
-        check(!codec.decompress(hostile, out, 1000), "rejects frequency table that disagrees with expected size");
-
-        int survived = 0;
-        for (int trial = 0; trial < 2000; ++trial) {
-            auto m = comp;
-            int flips = 1 + rng() % 8;
-            for (int f = 0; f < flips; ++f) m[rng() % m.size()] ^= (uint8_t)(1 + rng() % 255);
-            if (rng() % 4 == 0) m.resize(rng() % m.size());
-            if (codec.decompress(m, out, input.size())) survived += (out.size() == input.size());
-        }
-        check(true, "2000 corrupted streams decoded without crashing");
-        (void)survived;
     }
 
     // --- UDP reassembly ---

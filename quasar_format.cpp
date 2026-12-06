@@ -1,7 +1,6 @@
 #include "quasar_format.h"
 
 #include <bit>
-#include <cmath>
 #include <cstring>
 
 namespace {
@@ -35,7 +34,9 @@ void QuasarHeader::serialize(uint8_t* out) const {
     w.u8(flags);
     w.u64(original_size);
     w.bytes(nonce, 12);
-    w.f32(scale);
+    w.u16(bg_step);
+    w.u8(roi_step);
+    w.u8(levels);
     w.u16(width);
     w.u16(height);
     w.u64(timestamp_ms);
@@ -57,7 +58,9 @@ std::optional<QuasarHeader> QuasarHeader::parse(const uint8_t* in, size_t len, s
     h.flags = r.u8();
     h.original_size = r.u64();
     r.bytes(h.nonce, 12);
-    h.scale = r.f32();
+    h.bg_step = r.u16();
+    h.roi_step = r.u8();
+    h.levels = r.u8();
     h.width = r.u16();
     h.height = r.u16();
     h.timestamp_ms = r.u64();
@@ -73,13 +76,14 @@ std::optional<QuasarHeader> QuasarHeader::parse(const uint8_t* in, size_t len, s
     if (h.original_size > qsr::MAX_ORIGINAL_SIZE) { error = "original_size exceeds limit"; return std::nullopt; }
 
     bool wavelet = h.flags & qsr::FLAG_WAVELET;
-    bool huffman = h.flags & qsr::FLAG_HUFFMAN;
-    if (wavelet == huffman) { error = "exactly one of wavelet/binary pipeline must be set"; return std::nullopt; }
+    bool binary = h.flags & qsr::FLAG_BINARY;
+    if (wavelet == binary) { error = "exactly one of wavelet/binary pipeline must be set"; return std::nullopt; }
     if (wavelet) {
         uint64_t px = (uint64_t)h.width * h.height;
         if (h.width == 0 || h.height == 0 || px > qsr::MAX_PIXELS) { error = "image dimensions out of range"; return std::nullopt; }
         if (h.original_size != px) { error = "original_size does not match dimensions"; return std::nullopt; }
-        if (!std::isfinite(h.scale) || h.scale <= 0.0f) { error = "invalid quantization scale"; return std::nullopt; }
+        if (h.roi_step == 0) { error = "invalid ROI quantization step"; return std::nullopt; }
+        if (h.levels > qsr::MAX_LEVELS) { error = "too many wavelet levels"; return std::nullopt; }
     }
     return h;
 }

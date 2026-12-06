@@ -1,63 +1,69 @@
+// Integer 5/3 wavelet: perfect reconstruction and ROI mask dependency coverage.
 #include "wavelet.h"
-#include <iostream>
-#include <iomanip>
-#include <cmath>
-#include <cassert>
 
-void printImage(const GrayImage& img, const std::string& label) {
-    std::cout << "--- " << label << " ---" << std::endl;
-    for (int y = 0; y < std::min(8, img.height); ++y) {
-        for (int x = 0; x < std::min(8, img.width); ++x) {
-            std::cout << std::fixed << std::setprecision(4) << std::setw(8) << img.data[y * img.width + x] << " ";
-        }
-        std::cout << std::endl;
-    }
+#include <iostream>
+#include <random>
+
+static int failures = 0;
+static void check(bool ok, const std::string& name) {
+    std::cout << (ok ? "[PASS] " : "[FAIL] ") << name << std::endl;
+    if (!ok) failures++;
 }
 
 int main() {
-    const int N = 8;
-    const float scale = 1000.0f;
-    GrayImage img(N, N);
+    std::mt19937 rng(7);
+    const int sizes[][2] = {{1, 1}, {2, 3}, {7, 5}, {16, 16}, {33, 17}, {64, 48}, {101, 77}};
 
-    // Fill with some pattern
-    for (int y = 0; y < N; ++y) {
-        for (int x = 0; x < N; ++x) {
-            img.data[y * N + x] = static_cast<float>(y * 10.1234f + x * 0.5678f);
+    for (auto& s : sizes) {
+        int w = s[0], h = s[1];
+        std::vector<int32_t> img((size_t)w * h);
+        for (auto& v : img) v = (int32_t)(rng() % 256);
+        for (int levels = 0; levels <= 6; ++levels) {
+            auto c = img;
+            dwt53_forward(c, w, h, levels);
+            dwt53_inverse(c, w, h, levels);
+            if (c != img) { check(false, "perfect reconstruction " + std::to_string(w) + "x" + std::to_string(h) + " L" + std::to_string(levels)); goto next; }
         }
+        check(true, "perfect reconstruction " + std::to_string(w) + "x" + std::to_string(h) + " (levels 0-6)");
+    next:;
     }
 
-    GrayImage original = img;
-    std::cout << "Testing 32-bit High Precision Quantization with scale: " << scale << std::endl;
-    printImage(img, "Original Image (top 8x8)");
-
-    // 1. Transform
-    transform2D(img);
-
-    // 2. Quantize/Dequantize bridge
-    auto quantized = quantize(img, scale);
-    std::cout << "Quantized size: " << quantized.size() << " bytes (4 per pixel)" << std::endl;
-    
-    GrayImage reconstructed(N, N);
-    dequantize(quantized, reconstructed, scale);
-
-    // 3. Inverse Transform
-    inverseTransform2D(reconstructed);
-    printImage(reconstructed, "Reconstructed Image (top 8x8)");
-
-    // 4. Verification
-    float maxError = 0.0f;
-    for (int i = 0; i < N * N; ++i) {
-        float error = std::abs(reconstructed.data[i] - original.data[i]);
-        if (error > maxError) maxError = error;
+    // Subbands tile the image exactly once
+    {
+        int w = 101, h = 77, L = 4;
+        std::vector<int> cover((size_t)w * h, 0);
+        for (auto& b : subbands(w, h, L))
+            for (int y = b.y0; y < b.y0 + b.h; ++y)
+                for (int x = b.x0; x < b.x0 + b.w; ++x) cover[(size_t)y * w + x]++;
+        bool ok = true;
+        for (int v : cover) ok &= (v == 1);
+        check(ok, "subbands partition the coefficient plane");
     }
 
-    std::cout << "Maximum Reconstruction Error: " << maxError << std::endl;
-    
-    if (maxError < 0.001f) {
-        std::cout << "RESULT: 16-bit High Precision Quantization SUCCESSFUL!" << std::endl;
-    } else {
-        std::cout << "RESULT: FAILED (Error too high)" << std::endl;
+    // Randomising every coefficient outside the ROI mask must leave ROI pixels unchanged
+    {
+        int w = 101, h = 77, L = 4;
+        ROI rois[2] = {{30, 20, 12}, {80, 60, 9}};
+        auto mask = roi_coefficient_mask(w, h, L, rois, 2);
+        bool ok = true;
+        for (int trial = 0; trial < 20 && ok; ++trial) {
+            std::vector<int32_t> img((size_t)w * h);
+            for (auto& v : img) v = (int32_t)(rng() % 256);
+            auto c = img;
+            dwt53_forward(c, w, h, L);
+            for (size_t i = 0; i < c.size(); ++i) if (!mask[i]) c[i] = (int32_t)(rng() % 2001) - 1000;
+            dwt53_inverse(c, w, h, L);
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x) {
+                    bool in = false;
+                    for (auto& r : rois) in |= (x - r.x) * (x - r.x) + (y - r.y) * (y - r.y) <= r.r * r.r;
+                    if (in && c[(size_t)y * w + x] != img[(size_t)y * w + x]) ok = false;
+                }
+        }
+        size_t marked = 0; for (auto m : mask) marked += m;
+        check(ok, "ROI pixels depend only on masked coefficients (" + std::to_string(marked) + "/" + std::to_string(mask.size()) + " marked)");
     }
 
-    return 0;
+    std::cout << (failures ? "Wavelet tests FAILED" : "Wavelet tests SUCCESSFUL") << std::endl;
+    return failures ? 1 : 0;
 }

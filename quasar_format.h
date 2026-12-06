@@ -25,10 +25,11 @@ constexpr size_t   MAX_ROIS        = 8;
 constexpr size_t   HEADER_SIZE     = 107;
 
 // Flags
-constexpr uint8_t  FLAG_HUFFMAN    = 0x01;
+constexpr uint8_t  FLAG_BINARY     = 0x01; // generic byte pipeline
 constexpr uint8_t  FLAG_WAVELET    = 0x02;
 constexpr uint8_t  FLAG_ENCRYPTED  = 0x80;
-constexpr uint8_t  KNOWN_FLAGS     = FLAG_HUFFMAN | FLAG_WAVELET | FLAG_ENCRYPTED;
+constexpr uint8_t  KNOWN_FLAGS     = FLAG_BINARY | FLAG_WAVELET | FLAG_ENCRYPTED;
+constexpr uint8_t  MAX_LEVELS      = 6;
 
 // Resource limits applied to every archive (local or received)
 constexpr uint64_t MAX_ORIGINAL_SIZE = 64ull * 1024 * 1024;  // 64 MiB of source data
@@ -42,7 +43,9 @@ struct QuasarHeader {
     uint8_t  flags = 0;              // qsr::FLAG_*
     uint64_t original_size = 0;      // Original size in bytes
     uint8_t  nonce[12] = {0};        // 96-bit ChaCha20 nonce
-    float    scale = 0.0f;           // Quantization scale factor
+    uint16_t bg_step = 0;            // Background quantization step (0 = background discarded)
+    uint8_t  roi_step = 0;           // ROI quantization step (1 = lossless)
+    uint8_t  levels = 0;             // Wavelet decomposition depth
     uint16_t width = 0;
     uint16_t height = 0;
     uint64_t timestamp_ms = 0;       // Sender wall clock, ms since epoch (replay ordering)

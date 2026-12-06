@@ -1,157 +1,13 @@
 #include "wavelet.h"
+
 #include <algorithm>
+#include <cctype>
 #include <fstream>
 #include <iostream>
-#include <string>
-#include <cctype>
-#include <cmath>
 
-#if defined(__AVX2__) || defined(_M_AMD64) || defined(_M_X64)
-#include <immintrin.h>
-#endif
-
-/**
- * AVX2 Optimized Haar 1D Transform
- * 
- * Shuffle Logic (De-interleaving):
- * We start with 8 floats in a YMM register: [a0, b0, a1, b1, a2, b2, a3, b3]
- * We use _mm256_permutevar8x32_ps with indices [0, 2, 4, 6, 1, 3, 5, 7]
- * This separates the vector into two 128-bit halves:
- *   Low 128-bit:  [a0, a1, a2, a3] (Even pixels / A)
- *   High 128-bit: [b0, b1, b2, b3] (Odd pixels / B)
- * We then compute Avg = (A+B)*0.5 and Diff = (A-B) in parallel.
- */
-#if defined(__AVX2__)
-void haar1D_AVX2(const std::vector<float>& line, std::vector<float>& temp, int h) {
-    int i = 0;
-    __m256i mask = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
-
-    for (; i <= h - 4; i += 4) {
-        // Load 8 floats (4 pairs)
-        __m256 v = _mm256_loadu_ps(&line[i * 2]);
-        
-        // De-interleave
-        __m256 perm = _mm256_permutevar8x32_ps(v, mask);
-        
-        // Extract evens and odds
-        __m128 evens = _mm256_extractf128_ps(perm, 0);
-        __m128 odds  = _mm256_extractf128_ps(perm, 1);
-        
-        // Math
-        __m128 avgs = _mm_mul_ps(_mm_add_ps(evens, odds), _mm_set1_ps(0.5f));
-        __m128 diffs = _mm_sub_ps(evens, odds);
-        
-        // Store
-        _mm_storeu_ps(&temp[i], avgs);
-        _mm_storeu_ps(&temp[h + i], diffs);
-    }
-    
-    // Tail handling
-    for (; i < h; ++i) {
-        float a = line[2 * i];
-        float b = line[2 * i + 1];
-        temp[i] = (a + b) / 2.0f;
-        temp[h + i] = (a - b);
-    }
-}
-#endif
-
-void haar1D(std::vector<float>& line, int size) {
-    if (size < 2) return;
-
-    std::vector<float> temp(size);
-    int h = size / 2;
-
-#if defined(__AVX2__)
-    haar1D_AVX2(line, temp, h);
-#else
-    for (int i = 0; i < h; ++i) {
-        float a = line[2 * i];
-        float b = line[2 * i + 1];
-        temp[i] = (a + b) / 2.0f;
-        temp[h + i] = (a - b);
-    }
-#endif
-
-    // Copy back
-    for (int i = 0; i < size; ++i) {
-        line[i] = temp[i];
-    }
-}
-
-void invHaar1D(std::vector<float>& line, int size) {
-    if (size < 2) return;
-
-    std::vector<float> temp(size);
-    int h = size / 2;
-
-    for (int i = 0; i < h; ++i) {
-        float avg = line[i];
-        float detail = line[h + i];
-
-        // Reconstruction:
-        // a = avg + detail / 2
-        // b = avg - detail / 2
-        temp[2 * i] = avg + detail / 2.0f;
-        temp[2 * i + 1] = avg - detail / 2.0f;
-    }
-
-    for (int i = 0; i < size; ++i) {
-        line[i] = temp[i];
-    }
-}
-
-void transform2D(GrayImage& img) {
-    // 1. Transform Rows
-    for (int y = 0; y < img.height; ++y) {
-        std::vector<float> row(img.width);
-        for (int x = 0; x < img.width; ++x) {
-            row[x] = img.data[y * img.width + x];
-        }
-        haar1D(row, img.width);
-        for (int x = 0; x < img.width; ++x) {
-            img.data[y * img.width + x] = row[x];
-        }
-    }
-
-    // 2. Transform Columns
-    for (int x = 0; x < img.width; ++x) {
-        std::vector<float> col(img.height);
-        for (int y = 0; y < img.height; ++y) {
-            col[y] = img.data[y * img.width + x];
-        }
-        haar1D(col, img.height);
-        for (int y = 0; y < img.height; ++y) {
-            img.data[y * img.width + x] = col[y];
-        }
-    }
-}
-
-void inverseTransform2D(GrayImage& img) {
-    // 1. Inverse Columns
-    for (int x = 0; x < img.width; ++x) {
-        std::vector<float> col(img.height);
-        for (int y = 0; y < img.height; ++y) {
-            col[y] = img.data[y * img.width + x];
-        }
-        invHaar1D(col, img.height);
-        for (int y = 0; y < img.height; ++y) {
-            img.data[y * img.width + x] = col[y];
-        }
-    }
-
-    // 2. Inverse Rows
-    for (int y = 0; y < img.height; ++y) {
-        std::vector<float> row(img.width);
-        for (int x = 0; x < img.width; ++x) {
-            row[x] = img.data[y * img.width + x];
-        }
-        invHaar1D(row, img.width);
-        for (int x = 0; x < img.width; ++x) {
-            img.data[y * img.width + x] = row[x];
-        }
-    }
-}
+// ---------------------------------------------------------------------------
+// PGM I/O
+// ---------------------------------------------------------------------------
 
 // Reads the next whitespace-delimited header token, skipping '#' comments.
 static bool readPGMToken(std::istream& in, std::string& tok) {
@@ -188,87 +44,151 @@ bool loadPGM(const std::string& path, GrayImage& img) {
 
     img.width = (int)w;
     img.height = (int)h;
-    img.data.assign(buffer.size(), 0.0f);
-    for (size_t i = 0; i < buffer.size(); ++i) img.data[i] = static_cast<float>(buffer[i]);
+    img.pixels = std::move(buffer);
     return true;
 }
 
 bool savePGM(const std::string& path, const GrayImage& img) {
     std::ofstream file(path, std::ios::binary);
     if (!file) return false;
-
     file << "P5\n" << img.width << " " << img.height << "\n255\n";
-
-    std::vector<uint8_t> buffer(img.width * img.height);
-    for (size_t i = 0; i < img.data.size(); ++i) {
-        float val = std::clamp(img.data[i], 0.0f, 255.0f);
-        buffer[i] = static_cast<uint8_t>(val);
-    }
-    file.write(reinterpret_cast<const char*>(buffer.data()), buffer.size());
-    return true;
+    file.write(reinterpret_cast<const char*>(img.pixels.data()), (std::streamsize)img.pixels.size());
+    return (bool)file;
 }
 
-void applySaliency(GrayImage& img, const std::vector<ROI>& targets) {
-    if (targets.empty()) return;
+// ---------------------------------------------------------------------------
+// LeGall 5/3 lifting (1D). Output layout: [L0..L(nL-1) | H0..H(nH-1)].
+// Boundaries use symmetric extension: H[-1] = H[0], H[nH] = H[nH-1], x[n] = x[n-2].
+// Right shifts on signed values are arithmetic (floor) in C++20.
+// ---------------------------------------------------------------------------
 
-    for (int y = 0; y < img.height; ++y) {
-        for (int x = 0; x < img.width; ++x) {
-            bool in_any_roi = false;
-            
-            // Check if this pixel is inside ANY of the target bubbles
-            for (const auto& roi : targets) {
-                float dx = (float)x - (float)roi.x;
-                float dy = (float)y - (float)roi.y;
-                if ((dx * dx + dy * dy) <= (float)roi.r * (float)roi.r) {
-                    in_any_roi = true;
-                    break; 
-                }
-            }
+static void fwd53(int32_t* x, int n, int32_t* tmp) {
+    if (n < 2) return;
+    const int nL = (n + 1) / 2, nH = n / 2;
+    int32_t* L = tmp;
+    int32_t* H = tmp + nL;
+    for (int i = 0; i < nH; ++i) {
+        int32_t right = (2 * i + 2 < n) ? x[2 * i + 2] : x[2 * i];
+        H[i] = x[2 * i + 1] - ((x[2 * i] + right) >> 1);
+    }
+    for (int i = 0; i < nL; ++i) {
+        int32_t hl = H[i > 0 ? i - 1 : 0];
+        int32_t hr = H[i < nH ? i : nH - 1];
+        L[i] = x[2 * i] + ((hl + hr + 2) >> 2);
+    }
+    std::copy(tmp, tmp + n, x);
+}
 
-            if (!in_any_roi) {
-                img.data[y * img.width + x] = 0.0f;
+static void inv53(int32_t* x, int n, int32_t* tmp) {
+    if (n < 2) return;
+    const int nL = (n + 1) / 2, nH = n / 2;
+    const int32_t* L = x;
+    const int32_t* H = x + nL;
+    for (int i = 0; i < nL; ++i) {
+        int32_t hl = H[i > 0 ? i - 1 : 0];
+        int32_t hr = H[i < nH ? i : nH - 1];
+        tmp[2 * i] = L[i] - ((hl + hr + 2) >> 2);
+    }
+    for (int i = 0; i < nH; ++i) {
+        int32_t right = (i + 1 < nL) ? tmp[2 * i + 2] : tmp[2 * i];
+        tmp[2 * i + 1] = H[i] + ((tmp[2 * i] + right) >> 1);
+    }
+    std::copy(tmp, tmp + n, x);
+}
+
+// Mask equivalent of inv53's data dependencies: if sample k is needed, mark every
+// L/H coefficient the inverse reads to produce it (a conservative +/-1 neighbourhood).
+static void dilate53(uint8_t* m, int n, uint8_t* tmp) {
+    if (n < 2) return;
+    const int nL = (n + 1) / 2, nH = n / 2;
+    std::fill(tmp, tmp + n, 0);
+    for (int k = 0; k < n; ++k) {
+        if (!m[k]) continue;
+        int c = k / 2;
+        for (int j = std::max(0, c - 1); j <= std::min(nL - 1, c + 1); ++j) tmp[j] = 1;
+        for (int j = std::max(0, c - 1); j <= std::min(nH - 1, c + 1); ++j) tmp[nL + j] = 1;
+    }
+    std::copy(tmp, tmp + n, m);
+}
+
+// Applies a 1D operation to every row, then every column, of the top-left w x h region.
+template <typename T, typename Op>
+static void rows_then_cols(std::vector<T>& c, int stride, int w, int h, Op op, bool cols_first = false) {
+    std::vector<T> line(std::max(w, h)), tmp(std::max(w, h));
+    auto do_rows = [&] {
+        for (int y = 0; y < h; ++y) op(&c[(size_t)y * stride], w, tmp.data());
+    };
+    auto do_cols = [&] {
+        for (int x = 0; x < w; ++x) {
+            for (int y = 0; y < h; ++y) line[y] = c[(size_t)y * stride + x];
+            op(line.data(), h, tmp.data());
+            for (int y = 0; y < h; ++y) c[(size_t)y * stride + x] = line[y];
+        }
+    };
+    if (cols_first) { do_cols(); do_rows(); } else { do_rows(); do_cols(); }
+}
+
+void dwt53_forward(std::vector<int32_t>& c, int width, int height, int levels) {
+    int w = width, h = height;
+    for (int l = 0; l < levels && (w > 1 || h > 1); ++l) {
+        rows_then_cols(c, width, w, h, fwd53);
+        w = (w + 1) / 2; h = (h + 1) / 2;
+    }
+}
+
+void dwt53_inverse(std::vector<int32_t>& c, int width, int height, int levels) {
+    std::vector<std::pair<int, int>> dims;
+    int w = width, h = height;
+    for (int l = 0; l < levels && (w > 1 || h > 1); ++l) {
+        dims.push_back({w, h});
+        w = (w + 1) / 2; h = (h + 1) / 2;
+    }
+    for (auto it = dims.rbegin(); it != dims.rend(); ++it)
+        rows_then_cols(c, width, it->first, it->second, inv53, /*cols_first=*/true);
+}
+
+int default_levels(int width, int height) {
+    int levels = 0, m = std::min(width, height);
+    while (levels < 6 && m >= 16) { m = (m + 1) / 2; ++levels; }
+    return levels;
+}
+
+std::vector<Subband> subbands(int width, int height, int levels) {
+    struct Dim { int w, h, lw, lh; };
+    std::vector<Dim> dims;
+    int w = width, h = height;
+    for (int l = 0; l < levels && (w > 1 || h > 1); ++l) {
+        int lw = (w + 1) / 2, lh = (h + 1) / 2;
+        dims.push_back({w, h, lw, lh});
+        w = lw; h = lh;
+    }
+    std::vector<Subband> out;
+    int L = (int)dims.size();
+    out.push_back({0, 0, w, h, L, Orient::LL});
+    for (int l = L; l >= 1; --l) {
+        const Dim& d = dims[l - 1];
+        out.push_back({d.lw, 0, d.w - d.lw, d.lh, l, Orient::HL});
+        out.push_back({0, d.lh, d.lw, d.h - d.lh, l, Orient::LH});
+        out.push_back({d.lw, d.lh, d.w - d.lw, d.h - d.lh, l, Orient::HH});
+    }
+    return out;
+}
+
+std::vector<uint8_t> roi_coefficient_mask(int width, int height, int levels, const ROI* rois, int roi_count) {
+    std::vector<uint8_t> m((size_t)width * height, 0);
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            for (int k = 0; k < roi_count; ++k) {
+                int64_t dx = x - (int64_t)rois[k].x, dy = y - (int64_t)rois[k].y, r = rois[k].r;
+                if (dx * dx + dy * dy <= r * r) { m[(size_t)y * width + x] = 1; break; }
             }
         }
     }
-}
-
-std::vector<uint8_t> quantize(const GrayImage& img, float scale) {
-    std::vector<uint8_t> output;
-    // Reserve 4 bytes per pixel
-    output.reserve(img.data.size() * 4);
-
-    for (float val : img.data) {
-        // Upgrade to 32-bit integer to prevent overflow at high scales
-        int32_t quantized = static_cast<int32_t>(std::round(val * scale));
-        
-        // Split into 4 bytes (Big-Endian)
-        output.push_back(static_cast<uint8_t>((quantized >> 24) & 0xFF));
-        output.push_back(static_cast<uint8_t>((quantized >> 16) & 0xFF));
-        output.push_back(static_cast<uint8_t>((quantized >> 8) & 0xFF));
-        output.push_back(static_cast<uint8_t>(quantized & 0xFF));
+    // Propagate through each level exactly like the forward transform's layout
+    int w = width, h = height;
+    for (int l = 0; l < levels && (w > 1 || h > 1); ++l) {
+        rows_then_cols(m, width, w, h, dilate53);
+        w = (w + 1) / 2; h = (h + 1) / 2;
     }
-    return output;
-}
-
-void dequantize(const std::vector<uint8_t>& data, GrayImage& img, float scale) {
-    // We assume the image dimensions are already set in 'img'
-    img.data.assign(img.width * img.height, 0.0f);
-    
-    for (size_t i = 0; i < img.data.size(); ++i) {
-        if (4 * i + 3 >= data.size()) break;
-
-        // Reassemble from 4 bytes
-        uint8_t b3 = data[4 * i];
-        uint8_t b2 = data[4 * i + 1];
-        uint8_t b1 = data[4 * i + 2];
-        uint8_t b0 = data[4 * i + 3];
-        
-        // Cast to uint32_t first to prevent sign extension issues during shift
-        int32_t val = (static_cast<uint32_t>(b3) << 24) |
-                      (static_cast<uint32_t>(b2) << 16) |
-                      (static_cast<uint32_t>(b1) << 8) |
-                      static_cast<uint32_t>(b0);
-                      
-        img.data[i] = static_cast<float>(val) / scale;
-    }
+    return m;
 }

@@ -1,5 +1,5 @@
 /**
- * Quasar Protocol - Comprehensive Mission Edition (v2.1)
+ * Quasar Protocol - Comprehensive Mission Edition (v2.2)
  *
  * Author: Deevinandu
  * Purpose: Multipurpose telemetry/archive tool for ISRO IRoC-U and Thesis.
@@ -8,7 +8,6 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
-#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -23,7 +22,7 @@
 
 // Core Quasar Libraries
 #include "aead.h"
-#include "huffman.h"
+#include "codec.h"
 #include "quasar_format.h"
 #include "udp_link.h"
 #include "wavelet.h"
@@ -113,15 +112,24 @@ static uint16_t parse_u16(const char* s) {
 
 struct Decoded {
     QuasarHeader header;
-    std::vector<uint8_t> data; // decompressed bytes (quantized coefficients for images)
+    std::vector<uint8_t> data; // binary pipeline output
+    GrayImage image;           // image pipeline output
 };
+
+static ImageParams image_params(const QuasarHeader& h) {
+    ImageParams p;
+    p.bg_step = h.bg_step;
+    p.roi_step = h.roi_step;
+    p.levels = h.levels;
+    return p;
+}
 
 // Validates, authenticates/decrypts and decompresses one archive.
 // `key` may be null; encrypted archives then fail. Returns nullopt with `error` set on any problem.
 static std::optional<Decoded> decode_archive(const std::vector<uint8_t>& archive, const uint8_t* key, std::string& error) {
     auto parsed = QuasarHeader::parse(archive.data(), archive.size(), error);
     if (!parsed) return std::nullopt;
-    Decoded out{*parsed, {}};
+    Decoded out{*parsed, {}, {}};
     const QuasarHeader& h = out.header;
 
     size_t body_len = archive.size() - qsr::HEADER_SIZE;
@@ -143,9 +151,14 @@ static std::optional<Decoded> decode_archive(const std::vector<uint8_t>& archive
         payload.assign(archive.begin() + qsr::HEADER_SIZE, archive.end());
     }
 
-    uint64_t expected = (h.flags & qsr::FLAG_WAVELET) ? (uint64_t)h.width * h.height * 4 : h.original_size;
-    HuffmanCodec codec;
-    if (!codec.decompress(payload, out.data, expected)) {
+    bool ok;
+    if (h.flags & qsr::FLAG_WAVELET) {
+        out.image = GrayImage(h.width, h.height);
+        ok = decode_image(payload, h.targets, h.roi_count, image_params(h), out.image);
+    } else {
+        ok = decode_bytes(payload, out.data, h.original_size);
+    }
+    if (!ok) {
         error = "corrupt compressed stream";
         return std::nullopt;
     }
@@ -154,11 +167,8 @@ static std::optional<Decoded> decode_archive(const std::vector<uint8_t>& archive
 
 static bool write_output(const Decoded& d, const std::string& base, std::string& written) {
     if (d.header.flags & qsr::FLAG_WAVELET) {
-        GrayImage img(d.header.width, d.header.height);
-        dequantize(d.data, img, d.header.scale);
-        inverseTransform2D(img);
         written = base + ".pgm";
-        return savePGM(written, img);
+        return savePGM(written, d.image);
     }
     written = base + ".bin";
     std::ofstream out(written, std::ios::binary);
@@ -167,7 +177,7 @@ static bool write_output(const Decoded& d, const std::string& base, std::string&
 }
 
 static void print_usage(const char* prog) {
-    std::cerr << "Quasar Protocol v2.1 | Systems Engineer: Deevinandu\n"
+    std::cerr << "Quasar Protocol v2.2 | Systems Engineer: Deevinandu\n"
               << "Usage: " << prog << " <input/port> [options...]\n\n"
               << "Modes:\n"
               << "  --tx <ip> <port>      Stream mission data to GCS via UDP\n"
@@ -183,7 +193,9 @@ static void print_usage(const char* prog) {
               << "                        $QUASAR_KEY is used if no key file is given\n"
               << "  --key <hex>           PSK on the command line (visible in process list)\n"
               << "  --allow-plaintext     Rx: accept unencrypted frames even when a PSK is set\n"
-              << "  --scale <float>       Quantization precision (default 10.0)\n";
+              << "\nCompression (images):\n"
+              << "  --roi-step <1-255>    ROI quantization step (default 1 = lossless)\n"
+              << "  --bg-step <0-65535>   Background quantization step (default 24; 0 = drop background)\n";
 }
 
 // --- MAIN ---
@@ -197,7 +209,7 @@ int main(int argc, char* argv[]) {
     std::string tx_ip = "127.0.0.1";
     KeySource key_src;
     int tx_port = 0, rx_port = 0;
-    float scale = 10.0f;
+    ImageParams img_params;
 
     std::vector<ROI> mission_targets;
     float est_x = 0.0f, est_y = 0.0f, est_z = 0.0f;
@@ -214,7 +226,13 @@ int main(int argc, char* argv[]) {
             else if (arg == "--rx" && i + 1 < argc) { mode_rx = true; rx_port = parse_port(argv[++i]); }
             else if (arg == "--encrypt") do_encrypt = true;
             else if (arg == "--allow-plaintext") allow_plaintext = true;
-            else if (arg == "--scale" && i + 1 < argc) scale = std::stof(argv[++i]);
+            else if (arg == "--scale") throw std::invalid_argument("--scale was replaced by --roi-step / --bg-step");
+            else if (arg == "--bg-step" && i + 1 < argc) img_params.bg_step = parse_u16(argv[++i]);
+            else if (arg == "--roi-step" && i + 1 < argc) {
+                uint16_t v = parse_u16(argv[++i]);
+                if (v < 1 || v > 255) throw std::out_of_range("--roi-step must be 1-255");
+                img_params.roi_step = (uint8_t)v;
+            }
             else if (arg == "--key" && i + 1 < argc) key_src.key_arg = argv[++i];
             else if (arg == "--key-file" && i + 1 < argc) key_src.key_file = argv[++i];
             else if (arg == "--roi" && i + 3 < argc) {
@@ -234,7 +252,6 @@ int main(int argc, char* argv[]) {
             }
             else if (arg.rfind("--", 0) == 0) throw std::invalid_argument("unknown or incomplete option " + arg);
         }
-        if (!std::isfinite(scale) || scale <= 0.0f) throw std::invalid_argument("--scale must be a positive number");
         if (mission_targets.size() > qsr::MAX_ROIS) throw std::invalid_argument("at most 8 --roi targets are supported");
     } catch (const std::exception& e) {
         std::cerr << "Argument error at '" << current_opt << "': " << e.what() << "\n\n";
@@ -312,7 +329,7 @@ int main(int argc, char* argv[]) {
 
         if (fs::path(arg1).extension() == ".pgm") {
             std::cout << "[Vision] Processing PGM with Multi-ROI Support..." << std::endl;
-            GrayImage img(0, 0);
+            GrayImage img;
             if (!loadPGM(arg1, img)) { std::cerr << "Failed to load PGM (must be binary P5, 8-bit, <= 4096x4096): " << arg1 << std::endl; return 1; }
             header.file_type = 2;
             header.original_size = (uint64_t)img.width * img.height;
@@ -323,12 +340,15 @@ int main(int argc, char* argv[]) {
                 std::cout << " -> No ROI specified. Using center fallback." << std::endl;
             }
 
-            applySaliency(img, mission_targets);
-            transform2D(img);
-            HuffmanCodec codec;
-            finalData = codec.compress(quantize(img, scale));
+            img_params.levels = (uint8_t)default_levels(img.width, img.height);
+            finalData = encode_image(img, mission_targets.data(), (int)mission_targets.size(), img_params);
             header.flags |= qsr::FLAG_WAVELET;
-            header.scale = scale;
+            header.bg_step = img_params.bg_step;
+            header.roi_step = img_params.roi_step;
+            header.levels = img_params.levels;
+            std::cout << " -> " << img.pixels.size() << " px -> " << finalData.size() << " bytes (ROI step "
+                      << (int)img_params.roi_step << ", background step " << img_params.bg_step << ", "
+                      << (int)img_params.levels << " levels)" << std::endl;
         } else {
             std::cout << "[Binary] Processing generic archive..." << std::endl;
             std::error_code ec;
@@ -338,10 +358,9 @@ int main(int argc, char* argv[]) {
             std::ifstream inputFile(arg1, std::ios::binary);
             std::vector<uint8_t> fileData(size);
             if (!inputFile.read((char*)fileData.data(), (std::streamsize)size)) { std::cerr << "Read failed: " << arg1 << std::endl; return 1; }
-            HuffmanCodec codec;
-            finalData = codec.compress(fileData);
+            finalData = encode_bytes(fileData);
             header.original_size = size;
-            header.flags |= qsr::FLAG_HUFFMAN;
+            header.flags |= qsr::FLAG_BINARY;
         }
 
         header.timestamp_ms = now_ms();
